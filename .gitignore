@@ -17,3 +17,5 @@ skyseg.onnx.tmp
 *.pth
 *.safetensors
 data/
+logs/
+outputs/
