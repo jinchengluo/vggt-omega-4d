@@ -10,7 +10,8 @@ from vggt4d.masks.refine_dyn_mask import RefineDynMask
 from vggt4d.models.vggt4d import VGGTFor4D
 from vggt4d.masks.dynamic_mask import (adaptive_multiotsu_variance,
                                              cluster_attention_maps,
-                                             extract_dyn_map)
+                                             extract_dyn_map,
+                                             batch_extract_dyn_map)
 from vggt4d.utils.model_utils import inference, organize_qk_dict
 from vggt4d.utils.store import (save_depth, save_depth_conf,
                                 save_dynamic_masks, save_intrinsic_txt,
@@ -21,11 +22,15 @@ device = torch.device("cuda") \
     if torch.cuda.is_available() \
     else torch.device("cpu")
 
+print("Loading VGGT4D...")
 model = VGGTFor4D()
+print("Loading weights from ./checkpoints/model_tracker_fixed_e20.pt...")
 model.load_state_dict(torch.load(
-    "./checkpoints/model_tracker_fixed_e20.pt", weights_only=True))
+    "./checkpoints/model_tracker_fixed_e20.pt", weights_only=True, map_location="cpu", mmap=True,))
+print(f"Loading model on {device}...")
 model.eval()
 model = model.to(device)
+print("Done loading VGGT4D.")
 
 
 def process_scene(scene_dir: Path, output_dir: Path):
@@ -46,21 +51,21 @@ def process_scene(scene_dir: Path, output_dir: Path):
     print(f"Processing scene: {scene_dir.name} ({len(image_paths)} images)")
 
     images = load_and_preprocess_images(
-        [str(image_path) for image_path in image_paths]).to(device)
+        [str(image_path) for image_path in image_paths]).to(device, dtype=torch.bfloat16)
     n_img, _, h_img, w_img = images.shape
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # stage 1 predict depth map and dynamic map
     print("  Stage 1: predict depth map and dynamic map")
-    predictions1, qk_dict, enc_feat, agg_tokens_list = inference(
-        model, images)
+    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        predictions1, qk_dict, enc_feat, agg_tokens_list = inference(model, images)
     del agg_tokens_list
     qk_dict = organize_qk_dict(qk_dict, images.shape[0])
 
-    dyn_maps = extract_dyn_map(qk_dict, images)
-    # save memory usage
-    # dyn_maps = batch_extract_dyn_map(qk_dict, images)
+    dyn_maps = batch_extract_dyn_map(qk_dict, images)
+    del qk_dict
+    torch.cuda.empty_cache()
 
     n_img, _, h_img, w_img = images.shape
 
@@ -88,7 +93,8 @@ def process_scene(scene_dir: Path, output_dir: Path):
         del feat_map
 
     torch.cuda.empty_cache()
-    predictions2, _, _, _ = inference(model, images, dyn_masks.to(device))
+    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        predictions2, _, _, _ = inference(model, images, dyn_masks.to(device))
 
     pred_intrinsic = predictions1["intrinsic"]
     pred_cam2world2 = predictions2["cam2world"]
@@ -125,26 +131,37 @@ def process_scene(scene_dir: Path, output_dir: Path):
 
     print(f"  Saving predictions to {output_dir}\n")
     save_intrinsic_txt(output_dir, pred_intrinsic)
-    save_rgb(output_dir, images)
+    save_rgb(output_dir, images.float())
     save_depth(output_dir, pred_depths)
     save_depth_conf(output_dir, pred_conf)
     save_tum_poses(output_dir, pred_cam2world2)
     save_dynamic_masks(output_dir, refined_mask)
 
 
-def main(input_dir: str, output_dir: str):
+def main(input_dir: str, output_dir: str, split_file: str = None, scenes: list[str] = None):
     """
     Main function
 
     Args:
         input_dir: Input data directory path
         output_dir: Output result directory path
+        split_file: Training or validation split txt path file
+        scenes: list
     """
     input_dir = Path(input_dir)
     output_dir = Path(output_dir)
 
     scene_dirs = [d for d in input_dir.iterdir() if d.is_dir()]
     scene_dirs = sorted(scene_dirs)
+
+    if split_file is not None:
+        with open(split_file, "r") as f:
+            allowed = {line.strip() for line in f if line.strip()}
+        scene_dirs = [d for d in scene_dirs if d.name in allowed]
+
+    if scenes is not None:
+        scene_set = set(scenes)
+        scene_dirs = [d for d in scene_dirs if d.name in scene_set]
 
     if len(scene_dirs) == 0:
         raise ValueError(f"No scene directories found in {input_dir}")
@@ -162,7 +179,13 @@ def main(input_dir: str, output_dir: str):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="VGGT4D demo script")
     parser.add_argument("--input_dir", type=str, default=None, help="Input data directory path")
-    parser.add_argument("--output_dir", type=str,
-                        default=None, help="Output result directory path")
+    parser.add_argument("--output_dir", type=str, default=None, help="Output result directory path")
+    parser.add_argument("--split_file", type=str, default=None, help="Path to ImageSets val.txt")
+    parser.add_argument("--scenes", nargs="+", type=str, default=None, help="Specific scene names to run")
     args = parser.parse_args()
-    main(input_dir=args.input_dir, output_dir=args.output_dir)
+    main(
+        input_dir=args.input_dir,
+        output_dir=args.output_dir,
+        split_file=args.split_file,
+        scenes=args.scenes,
+    )

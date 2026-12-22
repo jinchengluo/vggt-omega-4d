@@ -3,15 +3,17 @@ name = "vggt-omega-4d"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.12,<3.15"
+requires-python = ">=3.12"
 dependencies = [
     "einops>=0.8.2",
     "evo>=1.38.3",
     "gradio>=6.34.0",
-    "huggingface-hub",
-    "hydra-core>=1.3.0",
+    "huggingface-hub>=2.8.0",
+    "hydra-core>=1.3.8",
+    "lightglue",
+    "matplotlib>=3.11.2",
     "numpy>=2.5.5",
-    "omegaconf>=2.4.0",
+    "omegaconf>=2.3.1",
     "onnxruntime>=1.32.0",
     "open3d>=0.20.0",
     "opencv-python>=5.1.0.95",
@@ -24,9 +26,10 @@ dependencies = [
     "scikit-image>=0.26.0",
     "scikit-learn>=1.10.0",
     "scipy>=1.18.1",
-    "torch>=2.15.0",
-    "torchvision>=0.29.2",
     "tqdm>=4.70.2",
-    "trimesh>=5.2.5",
+    "trimesh>=5.2.6",
     "viser>=1.1.1",
 ]
+
+[tool.uv.sources]
+lightglue = { git = "https://github.com/jytime/LightGlue.git" }
