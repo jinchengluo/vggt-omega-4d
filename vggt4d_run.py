@@ -119,7 +119,7 @@ def process_scene(scene_dir: Path, output_dir: Path):
     pred_depths = final_prediction["depth"]
     pred_conf = final_prediction["depth_conf"]
 
-    refiner = RefineDynMask(images, torch.tensor(pred_depths).to(device),
+    refiner = RefineDynMask(images.float(), torch.tensor(pred_depths).to(device),
                             dyn_masks.to(device),
                             torch.tensor(
                                 pred_cam2world).float().to(device),
