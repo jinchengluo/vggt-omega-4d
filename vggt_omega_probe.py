@@ -1,3 +1,5 @@
+"""Probe VGGT-Omega global and register attention layers on a single sequence."""
+
 import argparse
 from pathlib import Path
 
@@ -16,6 +18,19 @@ from vggt_omega.utils.load_fn import (
 
 
 def load_aggregator_weights(model: VGGTOmega, ckpt_path: Path) -> None:
+    """Load only the aggregator weights from a VGGT-Omega checkpoint.
+
+    The checkpoint is memory-mapped on CPU to reduce peak RAM usage. Heads that
+    are disabled on `model` are skipped via non-strict loading.
+
+    Args:
+        model: VGGT-Omega instance with the desired heads enabled or disabled.
+        ckpt_path: path to the released checkpoint (.pt).
+
+    Raises:
+        ValueError: if the loaded checkpoint object is not a dict.
+        RuntimeError: if any `aggregator.*` parameter is missing.
+    """
     ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=True, mmap=True)
     if isinstance(ckpt, dict):
         if "model" in ckpt and isinstance(ckpt["model"], dict):
@@ -25,7 +40,7 @@ def load_aggregator_weights(model: VGGTOmega, ckpt_path: Path) -> None:
         else:
             state = ckpt
     else:
-        raise ValueError(f"Format de checkpoint inattendu: {type(ckpt)}")
+        raise ValueError(f"Unexpected checkpoint format: {type(ckpt)}")
 
     cleaned = {}
     for k, v in state.items():
@@ -40,10 +55,10 @@ def load_aggregator_weights(model: VGGTOmega, ckpt_path: Path) -> None:
     missing_agg = [k for k in missing if k.startswith("aggregator.")]
     if missing_agg:
         raise RuntimeError(
-            f"{len(missing_agg)} clés aggregator manquantes (ex: {missing_agg[:5]}). "
-            "Vérifie la structure du checkpoint."
+            f"{len(missing_agg)} aggregator keys missing (e.g. {missing_agg[:5]}). "
+            "Check the checkpoint structure."
         )
-    print(f"Poids aggregator chargés ({len(unexpected)} clés têtes ignorées).")
+    print(f"Loaded aggregator weights ({len(unexpected)} head keys ignored).")
 
 
 def load_aligned_gt_masks(
@@ -53,9 +68,26 @@ def load_aligned_gt_masks(
     resolution: int,
     patch_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Load binary dynamic GT masks aligned with the preprocessed frames.
+
+    Any annotation ID > 0 is treated as dynamic. Resizing mirrors `load_fn.py`
+    using nearest-neighbor interpolation to preserve discrete mask labels.
+
+    Args:
+        gt_dir: folder containing ground-truth .png masks for one scene.
+        image_paths: sorted input frame paths (used to align sequence length).
+        mode: resize mode matching frame loading ("max_size" or "balanced").
+        resolution: target resolution passed to the image loader.
+        patch_size: ViT patch size (16 for VGGT-Omega).
+
+    Returns:
+        Tuple `(gt_px, gt_patch)` where `gt_px` is [S, H, W] binary float32 and
+        `gt_patch` is [S, n_h, n_w] fraction of dynamic pixels per patch, or
+        None if no .png masks exist in `gt_dir`.
+    """
     gt_paths = sorted(gt_dir.glob("*.png"))
     if len(gt_paths) == 0:
-        print(f"Attention: aucun masque GT trouvé dans {gt_dir}")
+        print(f"Warning: no GT masks found in {gt_dir}")
         return None
 
     n = min(len(gt_paths), len(image_paths))
@@ -85,10 +117,23 @@ def probe_scene(
     window: tuple[int, ...] = (-6, -4, -2, 2, 4, 6),
     tokens_dir: Path | None = None,
 ) -> dict:
-    """
-    Exécute une passe Aggregator avec hooks sur les 19 couches globales
-    et les 5 couches register-only.
-    images_b: [1, S, 3, H, W] en float32 dans [0, 1].
+    """Run one Aggregator forward pass with hooks on all inter-frame blocks.
+
+    Hooks attach to `q_norm` and `k_norm` of all 19 global blocks and 5
+    register-only blocks (plus `patch_embed` when caching tokens). Raw Q/K
+    tensors are never modified, so model outputs are unchanged.
+
+    Args:
+        model: VGGT-Omega model in eval mode.
+        images_b: float tensor [1, S, 3, H, W] in [0, 1] on the target device.
+        window: temporal frame offsets used for VGGT4D-style Gram statistics.
+        tokens_dir: if provided, directory where raw per-layer Q/K tensors,
+            `enc_feat.pt`, and `agg_outputs.pt` are saved in bfloat16.
+
+    Returns:
+        Dictionary containing layer indices, grid metadata, patch-to-patch Gram
+        statistics (`layer_maps`), register/camera-to-patch attention maps and
+        mass breakdowns, and frame-to-frame register-only attention matrices.
     """
     agg = model.aggregator
     patch_start = agg.patch_token_start  # 17 (1 cam + 16 reg)
@@ -96,13 +141,12 @@ def probe_scene(
     num_frames = images_b.shape[1]
     h_img, w_img = images_b.shape[-2:]
     n_h, n_w = h_img // agg.patch_size, w_img // agg.patch_size
-    n_p = n_h * n_w
     window_t = torch.tensor(window, device=images_b.device)
 
     global_indices = [i for i, t in enumerate(agg.inter_frame_attention_types) if t == "global"]
     reg_block_indices = [i for i, t in enumerate(agg.inter_frame_attention_types) if t == "register"]
-    print(f"Couches globales ({len(global_indices)}): {global_indices}")
-    print(f"Couches register-only ({len(reg_block_indices)}): {reg_block_indices}")
+    print(f"Global layers ({len(global_indices)}): {global_indices}")
+    print(f"Register-only layers ({len(reg_block_indices)}): {reg_block_indices}")
 
     q_buf: dict[int, torch.Tensor] = {}
     cache = {
@@ -113,17 +157,18 @@ def probe_scene(
         "patch_size": agg.patch_size,
         "n_reg": n_reg,
         "window": window,
-        "layer_maps": {},         # Gram stats patch->patch par couche globale
-        "reg_to_patch_in": {},    # [S, n_h, n_w] attention reçue par patch depuis tous les registres
-        "reg_to_patch_same": {},  # [S, n_h, n_w] registres de t -> patches de t
-        "reg_to_patch_max": {},   # [S, n_h, n_w] max sur les 16 registres (reçue)
-        "cam_to_patch_in": {},    # [S, n_h, n_w] attention reçue par patch depuis les cam tokens
-        "reg_stats": {},          # part de masse d'attention des registres vers cam/reg/patch
-        "reg_block_attn": {},     # [S, S] attention frame-à-frame dans les 5 blocs register-only
-        "reg_block_cam_mass": {}, # part de masse vers le camera token dans les 5 blocs register-only
+        "layer_maps": {},          # Per-layer patch->patch Gram stats
+        "reg_to_patch_in": {},     # [S, n_h, n_w] mean attention received from all registers
+        "reg_to_patch_same": {},   # [S, n_h, n_w] attention from frame t's registers to frame t's patches
+        "reg_to_patch_max": {},    # [S, n_h, n_w] max over the 16 registers (received)
+        "cam_to_patch_in": {},     # [S, n_h, n_w] mean attention received from camera tokens
+        "reg_stats": {},           # Register attention mass share to cam/reg/patch
+        "reg_block_attn": {},      # [S, S] frame-to-frame attention in register-only blocks
+        "reg_block_cam_mass": {},  # Attention mass toward the camera token in register-only blocks
     }
 
     def enc_hook(_mod, _inp, out):
+        """Cache encoder patch embeddings in bfloat16."""
         if tokens_dir is not None:
             feat = out["x_norm_patchtokens"] if isinstance(out, dict) else out
             torch.save(
@@ -132,15 +177,17 @@ def probe_scene(
             )
 
     def make_q_hook(idx: int):
+        """Build a forward hook that buffers post-norm Q in bfloat16."""
         def _hook(_mod, _inp, out):
-            # Cast en bf16 pour limiter le pic VRAM (même plage d'exposants que fp32)
+            # Cast to bf16 to reduce peak VRAM while keeping the fp32 exponent range.
             q_buf[idx] = out.detach().to(torch.bfloat16)
         return _hook
 
     def make_global_k_hook(idx: int):
+        """Build a forward hook extracting register/camera attention and Gram stats."""
         def _hook(_mod, _inp, out):
-            q = q_buf.pop(idx)[0]                      # [H, S*T, d]
-            k = out.detach().to(torch.bfloat16)[0]     # [H, S*T, d]
+            q = q_buf.pop(idx)[0]                   # [H, S*T, d]
+            k = out.detach().to(torch.bfloat16)[0]  # [H, S*T, d]
             n_heads, st, d = q.shape
             t_tot = st // num_frames
             scale = d ** -0.5
@@ -154,7 +201,7 @@ def probe_scene(
                     tokens_dir / f"layer_{idx:02d}.pt",
                 )
 
-            # 1) Attention exacte register->all et camera->all (vrai softmax sur S*T)
+            # 1) Exact register->all and camera->all attention (full softmax over S*T)
             mass_cam = mass_reg = mass_patch = 0.0
             per_reg_mass = torch.zeros(n_reg, 3, dtype=torch.float32)
             reg_in = torch.zeros(num_frames, n_h, n_w, device=q.device, dtype=torch.float32)
@@ -168,9 +215,9 @@ def probe_scene(
                 logits = torch.matmul(q_r_t, k_t_all) * scale
                 attn = F.softmax(logits.float(), dim=-1).view(n_heads, n_reg, num_frames, t_tot)
 
-                m_cam = attn[..., :1].sum(dim=(-2, -1)).mean(dim=0)               # [n_reg]
-                m_reg = attn[..., 1:patch_start].sum(dim=(-2, -1)).mean(dim=0)    # [n_reg]
-                m_pat = attn[..., patch_start:].sum(dim=(-2, -1)).mean(dim=0)     # [n_reg]
+                m_cam = attn[..., :1].sum(dim=(-2, -1)).mean(dim=0)            # [n_reg]
+                m_reg = attn[..., 1:patch_start].sum(dim=(-2, -1)).mean(dim=0) # [n_reg]
+                m_pat = attn[..., patch_start:].sum(dim=(-2, -1)).mean(dim=0)  # [n_reg]
                 mass_cam += m_cam.mean().item()
                 mass_reg += m_reg.mean().item()
                 mass_patch += m_pat.mean().item()
@@ -178,9 +225,9 @@ def probe_scene(
                 per_reg_mass[:, 1] += m_reg.cpu()
                 per_reg_mass[:, 2] += m_pat.cpu()
 
-                attn_p = attn[..., patch_start:]  # [H, n_reg, S, n_p]
-                mean_hr = attn_p.mean(dim=(0, 1))           # [S, n_p]
-                max_r = attn_p.mean(dim=0).amax(dim=0)      # [S, n_p]
+                attn_p = attn[..., patch_start:]       # [H, n_reg, S, n_p]
+                mean_hr = attn_p.mean(dim=(0, 1))      # [S, n_p]
+                max_r = attn_p.mean(dim=0).amax(dim=0) # [S, n_p]
                 reg_in += mean_hr.view(num_frames, n_h, n_w)
                 reg_in_max += max_r.view(num_frames, n_h, n_w)
                 reg_same[t] = mean_hr[t].view(n_h, n_w)
@@ -194,15 +241,15 @@ def probe_scene(
                 "cam": mass_cam / num_frames,
                 "reg": mass_reg / num_frames,
                 "patch": mass_patch / num_frames,
-                "per_reg": (per_reg_mass / num_frames),  # [n_reg, 3]
+                "per_reg": per_reg_mass / num_frames,  # [n_reg, 3]
             }
             cache["reg_to_patch_in"][idx] = (reg_in / num_frames).cpu()
             cache["reg_to_patch_max"][idx] = (reg_in_max / num_frames).cpu()
             cache["reg_to_patch_same"][idx] = reg_same.cpu()
             cache["cam_to_patch_in"][idx] = (cam_in / num_frames).cpu()
 
-            # 2) Statistiques de Gram patch->patch sur la fenêtre VGGT4D
-            # Fidèle à dynamic_mask.py: mean(heads, src) puis mean / std sur dim=-1 (tokens source)
+            # 2) Patch->patch Gram statistics over the VGGT4D temporal window
+            # Matches dynamic_mask.py: mean(src, heads), then mean/std over source tokens (dim=-1).
             q_p = q_f[:, :, patch_start:, :].permute(1, 0, 2, 3)  # [S, H, n_p, d]
             k_p = k_f[:, :, patch_start:, :].permute(1, 0, 2, 3)
 
@@ -241,28 +288,33 @@ def probe_scene(
                 "S_QK": torch.stack(s_qk).cpu(),
                 "V_QK": torch.stack(v_qk).cpu(),
             }
-            print(f"  [global {idx:2d}] reg->cam={cache['reg_stats'][idx]['cam']:.3f} "
-                  f"reg->reg={cache['reg_stats'][idx]['reg']:.3f} "
-                  f"reg->patch={cache['reg_stats'][idx]['patch']:.3f}", flush=True)
+            print(
+                f"  [global {idx:2d}] reg->cam={cache['reg_stats'][idx]['cam']:.3f} "
+                f"reg->reg={cache['reg_stats'][idx]['reg']:.3f} "
+                f"reg->patch={cache['reg_stats'][idx]['patch']:.3f}",
+                flush=True,
+            )
             del q, k, q_f, k_f, q_p, k_p
         return _hook
 
     def make_reg_block_k_hook(idx: int):
+        """Build a forward hook summarizing frame-to-frame attention in register blocks."""
         def _hook(_mod, _inp, out):
-            q = q_buf.pop(idx)[0]                      # [H, S*(1+n_reg), d]
+            q = q_buf.pop(idx)[0]  # [H, S*(1+n_reg), d]
             k = out.detach().to(torch.bfloat16)[0]
             n_heads, st, d = q.shape
             t_reg = st // num_frames
             scale = d ** -0.5
             q_f = q.view(n_heads, num_frames, t_reg, d)
             k_f = k.view(n_heads, num_frames, t_reg, d)
+
             if tokens_dir is not None:
                 torch.save(
                     {"q": q_f.cpu(), "k": k_f.cpu(), "type": "register"},
                     tokens_dir / f"layer_{idx:02d}.pt",
                 )
-            k_t_all = k.transpose(-2, -1)
 
+            k_t_all = k.transpose(-2, -1)
             f2f = torch.zeros(num_frames, num_frames, device=q.device, dtype=torch.float32)
             cam_mass = 0.0
             for t in range(num_frames):
@@ -306,29 +358,32 @@ def probe_scene(
     return cache
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Probe VGGT-Omega global & register attention layers on one scene")
-    parser.add_argument("--input_dir", type=str, required=True, help="ex: data/DAVIS-2017/JPEGImages/480p")
-    parser.add_argument("--scene", type=str, required=True, help="ex: car-shadow")
-    parser.add_argument("--gt_dir", type=str, default=None, help="ex: data/DAVIS-2017/Annotations_unsupervised/480p")
-    parser.add_argument("--ckpt", type=str, required=True, help="Chemin vers le checkpoint VGGT-Omega (.pt)")
+def main() -> None:
+    """Parse CLI arguments, run probing on one scene, and save the cache."""
+    parser = argparse.ArgumentParser(
+        description="Probe VGGT-Omega global and register attention layers on one scene."
+    )
+    parser.add_argument("--input_dir", type=str, required=True, help="e.g. data/DAVIS-2017/JPEGImages/480p")
+    parser.add_argument("--scene", type=str, required=True, help="e.g. car-shadow")
+    parser.add_argument("--gt_dir", type=str, default=None, help="e.g. data/DAVIS-2017/Annotations_unsupervised/480p")
+    parser.add_argument("--ckpt", type=str, required=True, help="Path to the VGGT-Omega checkpoint (.pt)")
     parser.add_argument("--output_dir", type=str, default="outputs/vggt_omega_probe")
-    parser.add_argument("--mode", type=str, default="max_size", choices=["max_size", "balanced"])
+    parser.add_argument("--mode", type=str, default="balanced", choices=["max_size", "balanced"])
     parser.add_argument("--resolution", type=int, default=416)
     parser.add_argument(
         "--no_cache_tokens",
         action="store_true",
-        help="Désactive la sauvegarde des tokens Q/K complets et enc_feat",
+        help="Disable saving full per-layer Q/K tensors, enc_feat, and agg_outputs",
     )
     args = parser.parse_args()
 
     scene_dir = Path(args.input_dir) / args.scene
     image_paths = sorted(list(scene_dir.glob("*.jpg")) + list(scene_dir.glob("*.png")))
     if not image_paths:
-        raise FileNotFoundError(f"Aucune image trouvée dans {scene_dir}")
+        raise FileNotFoundError(f"No images found in {scene_dir}")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Scène: {args.scene} ({len(image_paths)} images) | Device: {device}")
+    print(f"Scene: {args.scene} ({len(image_paths)} frames) | Device: {device}")
 
     images = load_and_preprocess_images(
         [str(p) for p in image_paths],
@@ -336,7 +391,7 @@ def main():
         image_resolution=args.resolution,
         patch_size=16,
     )
-    print(f"Résolution prétraitée: {tuple(images.shape)} (patches: {images.shape[-2]//16}x{images.shape[-1]//16})")
+    print(f"Preprocessed shape: {tuple(images.shape)} (patches: {images.shape[-2]//16}x{images.shape[-1]//16})")
 
     model = VGGTOmega(enable_camera=False, enable_depth=False, enable_alignment=False, autocast=True)
     load_aggregator_weights(model, Path(args.ckpt))
@@ -359,7 +414,7 @@ def main():
 
     out_path = out_dir / "probe_cache.pt"
     torch.save(cache, out_path)
-    print(f"Cache sauvegardé dans {out_path} ({out_path.stat().st_size / 1e6:.1f} Mo)")
+    print(f"Saved probe cache to {out_path} ({out_path.stat().st_size / 1e6:.1f} MB)")
 
 
 if __name__ == "__main__":
