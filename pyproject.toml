@@ -27,6 +27,7 @@ dependencies = [
     "scikit-learn>=1.10.0",
     "scipy>=1.18.1",
     "tqdm>=4.70.2",
+    "transformers>=5.27.1",
     "trimesh>=5.2.6",
     "viser>=1.1.1",
 ]
