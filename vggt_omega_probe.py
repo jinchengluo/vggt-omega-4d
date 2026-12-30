@@ -253,7 +253,7 @@ def probe_scene(
             q_p = q_f[:, :, patch_start:, :].permute(1, 0, 2, 3)  # [S, H, n_p, d]
             k_p = k_f[:, :, patch_start:, :].permute(1, 0, 2, 3)
 
-            s_qq, v_qq, s_kk, v_kk, s_qk, v_qk = [], [], [], [], [], []
+            s_qq, v_qq, s_kk, v_kk, s_qk, v_qk, s_kq, v_kq = [], [], [], [], [], [], [], []
             for t in range(num_frames):
                 src_ids = t + window_t
                 src_ids = src_ids[(src_ids >= 0) & (src_ids < num_frames)]
@@ -280,6 +280,11 @@ def probe_scene(
                 v_qk.append(m_qk.std(dim=-1).view(n_h, n_w))
                 del m_qk
 
+                m_kq = torch.matmul(k_ref, q_src_t).float().mean(dim=(0, 1))
+                s_kq.append(m_kq.mean(dim=-1).view(n_h, n_w))
+                v_kq.append(m_kq.std(dim=-1).view(n_h, n_w))
+                del m_kq
+
             cache["layer_maps"][idx] = {
                 "S_QQ": torch.stack(s_qq).cpu(),
                 "V_QQ": torch.stack(v_qq).cpu(),
@@ -287,6 +292,8 @@ def probe_scene(
                 "V_KK": torch.stack(v_kk).cpu(),
                 "S_QK": torch.stack(s_qk).cpu(),
                 "V_QK": torch.stack(v_qk).cpu(),
+                "S_KQ": torch.stack(s_kq).cpu(),
+                "V_KQ": torch.stack(v_kq).cpu(),
             }
             print(
                 f"  [global {idx:2d}] reg->cam={cache['reg_stats'][idx]['cam']:.3f} "
