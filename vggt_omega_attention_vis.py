@@ -14,6 +14,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from tqdm import tqdm
 from sklearn.metrics import roc_auc_score
 
 PAIR_NAMES = ("QK", "QQ", "KQ", "KK")
@@ -390,7 +391,7 @@ def aggregate_scenes(
     include_registers: bool = False,
 ) -> None:
     """Aggregate raw Gram-pair (and optionally register) stats with equal scene weight."""
-    cache_paths = sorted(aggregate_dir.glob("*/probe_cache.pt"))
+    cache_paths = sorted(aggregate_dir.glob("*/vggt_omega_probe_cache.pt"))
     if not cache_paths:
         raise FileNotFoundError(f"No */probe_cache.pt found under {aggregate_dir}")
 
@@ -403,7 +404,7 @@ def aggregate_scenes(
     reg_enr_rows: dict[str, list[np.ndarray]] = {name: [] for name, _ in REG_ENR_SPECS}
     gt_scenes = 0
 
-    for cp in cache_paths:
+    for cp in tqdm(cache_paths, desc="Aggregate Scenes Probes"):
         cache = torch.load(str(cp), map_location="cpu", weights_only=False)
         layers: list[int] = cache["global_indices"]
         if ref_layers is None:
@@ -583,20 +584,12 @@ if __name__ == "__main__":
 
     """
     # single sequence 
-    # plot global mean and std gram statistics attention map (+ gram_pairs_auc_curves.png if GT available)
-
-    python vggt_omega_attention_vis.py --cache outputs/vggt_omega_probe/camel/vggt_omega_probe_cache.pt
-
-    # single sequence 
-    # same as above + registers diagnostic
-
+    ```
     python vggt_omega_attention_vis.py --cache outputs/vggt_omega_probe/camel/vggt_omega_probe_cache.pt --registers
+    ```
 
     # multi sequences
-
-    python vggt_omega_attention_vis.py --aggregate_dir outputs/vggt_omega_probe
-
-    # or
-
+    ```
     python vggt_omega_attention_vis.py --aggregate_dir outputs/vggt_omega_probe --registers
+    ```
     """

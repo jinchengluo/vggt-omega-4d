@@ -3,6 +3,8 @@
 import argparse
 from contextlib import nullcontext
 from pathlib import Path
+import sys
+from contextlib import contextmanager, nullcontext
 
 import numpy as np
 import torch
@@ -310,6 +312,42 @@ def probe_scene(
     return cache
 
 
+class _TeeStream:
+    """Duplicate writes to both the original terminal stream and a log file."""
+
+    def __init__(self, stream, log_file) -> None:
+        self._stream = stream
+        self._log_file = log_file
+
+    def write(self, data: str) -> int:
+        self._stream.write(data)
+        self._log_file.write(data)
+        return len(data)
+
+    def flush(self) -> None:
+        self._stream.flush()
+        self._log_file.flush()
+
+    def isatty(self) -> bool:
+        return self._stream.isatty()
+
+    @property
+    def encoding(self) -> str:
+        return getattr(self._stream, "encoding", "utf-8")
+
+
+@contextmanager
+def tee_stdout(log_path: Path):
+    """Mirror `sys.stdout` to `log_path` while preserving live terminal output."""
+    original = sys.stdout
+    with open(log_path, "w", encoding="utf-8", buffering=1) as log_file:
+        sys.stdout = _TeeStream(original, log_file)
+        try:
+            yield
+        finally:
+            sys.stdout = original
+
+
 def main() -> None:
     """Parse CLI arguments, run probing on one scene, and save the cache."""
     parser = argparse.ArgumentParser(
@@ -334,60 +372,55 @@ def main() -> None:
     if not image_paths:
         raise FileNotFoundError(f"No images found in {scene_dir}")
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Scene: {args.scene} ({len(image_paths)} frames) | Device: {device}")
-
-    images = load_and_preprocess_images(
-        [str(p) for p in image_paths],
-        mode=args.mode,
-        image_resolution=args.resolution,
-        patch_size=16,
-    )
-    print(f"Preprocessed shape: {tuple(images.shape)} (patches: {images.shape[-2]//16}x{images.shape[-1]//16})")
-
-    model = VGGTOmega(enable_camera=False, enable_depth=False, enable_alignment=False, autocast=True)
-    load_aggregator_weights(model, Path(args.ckpt))
-    model.eval().to(device)
-
     out_dir = Path(args.output_dir) / args.scene
     out_dir.mkdir(parents=True, exist_ok=True)
-    tokens_dir = (out_dir / "tokens_qk") if args.cache_tokens else None
-    if tokens_dir is not None:
-        tokens_dir.mkdir(parents=True, exist_ok=True)
+    log_path = out_dir / "probe_log.txt"
 
-    cache = probe_scene(model, images.unsqueeze(0).to(device), tokens_dir=tokens_dir)
-    cache["scene"] = args.scene
-    cache["images_uint8"] = (images.clamp(0, 1).permute(0, 2, 3, 1).numpy() * 255).astype(np.uint8)
+    with tee_stdout(log_path):
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        print(f"Scene: {args.scene} ({len(image_paths)} frames) | Device: {device}")
 
-    if args.gt_dir is not None:
-        gt_res = load_aligned_gt_masks(Path(args.gt_dir) / args.scene, image_paths, args.mode, args.resolution, 16)
-        if gt_res is not None:
-            cache["gt_px"], cache["gt_patch"] = gt_res
+        images = load_and_preprocess_images(
+            [str(p) for p in image_paths],
+            mode=args.mode,
+            image_resolution=args.resolution,
+            patch_size=16,
+        )
+        print(f"Preprocessed shape: {tuple(images.shape)} (patches: {images.shape[-2]//16}x{images.shape[-1]//16})")
 
-    out_path = out_dir / "vggt_omega_probe_cache.pt"
-    torch.save(cache, out_path)
-    print(f"Saved probe cache to {out_path} ({out_path.stat().st_size / 1e6:.1f} MB)")
+        model = VGGTOmega(enable_camera=False, enable_depth=False, enable_alignment=False, autocast=True)
+        load_aggregator_weights(model, Path(args.ckpt))
+        model.eval().to(device)
+
+        tokens_dir = (out_dir / "tokens_qk") if args.cache_tokens else None
+        if tokens_dir is not None:
+            tokens_dir.mkdir(parents=True, exist_ok=True)
+
+        cache = probe_scene(model, images.unsqueeze(0).to(device), tokens_dir=tokens_dir)
+        cache["scene"] = args.scene
+        cache["images_uint8"] = (images.clamp(0, 1).permute(0, 2, 3, 1).numpy() * 255).astype(np.uint8)
+
+        if args.gt_dir is not None:
+            gt_res = load_aligned_gt_masks(Path(args.gt_dir) / args.scene, image_paths, args.mode, args.resolution, 16)
+            if gt_res is not None:
+                cache["gt_px"], cache["gt_patch"] = gt_res
+
+        out_path = out_dir / "vggt_omega_probe_cache.pt"
+        torch.save(cache, out_path)
+        print(f"Saved probe cache to {out_path} ({out_path.stat().st_size / 1e6:.1f} MB)")
+        print(f"Saved log to {log_path}")
 
 
 if __name__ == "__main__":
     main()
 
     """
-    # standard run
-    # write probe_cache.pt for a unique scene (no tokens_qk/)
-
+    ```
     python vggt_omega_probe.py \
         --input_dir data/DAVIS-2017/JPEGImages/480p \
-        --scene camel \
+        --scene <scene> \
         --gt_dir data/DAVIS-2017/Annotations_unsupervised/480p \
-        --ckpt checkpoints/vggt_omega_1b_416_reproduce.pt
-
-    # additional save for layers Q/K raw tokens, enc_feat.pt et agg_outputs.pt
-
-    python vggt_omega_probe.py \
-        --input_dir data/DAVIS-2017/JPEGImages/480p \
-        --scene camel \
-        --gt_dir data/DAVIS-2017/Annotations_unsupervised/480p \
-        --ckpt checkpoints/vggt_omega_1b_416_reproduce.pt
+        --ckpt checkpoints/vggt_omega_1b_416_reproduce.pt \
         --cache_tokens
+    ```
     """
