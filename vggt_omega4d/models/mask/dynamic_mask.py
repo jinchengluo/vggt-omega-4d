@@ -79,52 +79,91 @@ PRESETS: dict[str, MaskConfig] = {
         default_term_op="prod",
     ),
     # Clean 5-term Fig. 4 mirror adapted to VGGT-Omega (swaps noisy V_QK / V_QQ for S_KQ / V_KQ).
+    # "vggt_omega4d_minimal": MaskConfig(
+    #     name="vggt_omega4d_minimal",
+    #     shallow=(
+    #         TermSpec("S_KK", (3, 4, 5), invert=True),
+    #         TermSpec("S_KQ", (3, 5), invert=False),
+    #     ),
+    #     middle=(TermSpec("S_QQ", (3, 4, 5), invert=True),),
+    #     deep=(
+    #         TermSpec("S_QQ", (19, 23), invert=False),
+    #         TermSpec("V_KQ", (19,), invert=True),
+    #     ),
+    #     default_term_op="prod",
+    # ),
     "vggt_omega4d_minimal": MaskConfig(
         name="vggt_omega4d_minimal",
         shallow=(
             TermSpec("S_KK", (3, 4, 5), invert=True),
-            TermSpec("S_KQ", (3, 5), invert=False),
+            TermSpec("V_KK", (4, 5, 7), invert=True),
         ),
         middle=(TermSpec("S_QQ", (3, 4, 5), invert=True),),
         deep=(
-            TermSpec("S_QQ", (19, 23), invert=False),
-            TermSpec("V_KQ", (19,), invert=True),
+            TermSpec("S_KK", (22, 23), invert=False),
+            TermSpec("V_QQ", (18, 19, 21), invert=True),
         ),
         default_term_op="prod",
     ),
     # Multi-cue VGGT-Omega4D recipe combining the strongest stable signals from n=60.
+    # "vggt_omega4d": MaskConfig(
+    #     name="vggt_omega4d",
+    #     shallow=(
+    #         TermSpec("S_KK", (3, 4, 5), invert=True),
+    #         TermSpec("S_KQ", (0, 3, 5), invert=False),
+    #         TermSpec("V_KK", (4, 7), invert=True),
+    #     ),
+    #     middle=(TermSpec("S_QQ", (3, 4, 5), invert=True),),
+    #     deep=(
+    #         TermSpec("S_QQ", (19, 23), invert=False),
+    #         TermSpec("S_KK", (23,), invert=False),
+    #         TermSpec("V_KQ", (19,), invert=True),
+    #         TermSpec("V_KK", (19,), invert=True),
+    #         TermSpec("V_QQ", (21,), invert=True),
+    #     ),
+    #     default_term_op="geomean",
+    # ),
     "vggt_omega4d": MaskConfig(
         name="vggt_omega4d",
         shallow=(
             TermSpec("S_KK", (3, 4, 5), invert=True),
-            TermSpec("S_KQ", (0, 3, 5), invert=False),
-            TermSpec("V_KK", (4, 7), invert=True),
+            TermSpec("S_QQ", (3, 4, 5), invert=True),
         ),
-        middle=(TermSpec("S_QQ", (3, 4, 5), invert=True),),
+        middle=(
+            TermSpec("S_QQ", (5, 7), invert=True),
+            TermSpec("S_KK", (5, 7), invert=True),
+        ),
         deep=(
-            TermSpec("S_QQ", (19, 23), invert=False),
-            TermSpec("S_KK", (23,), invert=False),
-            TermSpec("V_KQ", (19,), invert=True),
-            TermSpec("V_KK", (19,), invert=True),
-            TermSpec("V_QQ", (21,), invert=True),
+            TermSpec("S_KK", (22, 23), invert=False),
+            TermSpec("S_QQ", (22,), invert=False),
+            TermSpec("V_QQ", (18, 19, 21), invert=True),
+            TermSpec("V_KK", (18, 19, 21), invert=True),
+            TermSpec("V_KQ", (18, 19, 21), invert=True),
         ),
         default_term_op="geomean",
     ),
 }
 
 
-def norm01_tensor(x: torch.Tensor, mode: str = "frame") -> torch.Tensor:
-    """Min-max normalize `[S, n_h, n_w]` tensor to `[0, 1]` per frame or sequence."""
+def norm01_tensor(
+    x: torch.Tensor,
+    mode: str = "frame",
+    q_low: float = 0.02,
+    q_high: float = 0.98,
+) -> torch.Tensor:
+    """Robustly normalize `[S, n_h, n_w]` to `[0, 1]` using quantile clipping."""
     xf = x.float()
     if mode == "frame":
-        mins = xf.amin(dim=(-2, -1), keepdim=True)
-        maxs = xf.amax(dim=(-2, -1), keepdim=True)
+        flat = xf.flatten(-2)
+        mins = torch.quantile(flat, q_low, dim=-1).view(-1, 1, 1)
+        maxs = torch.quantile(flat, q_high, dim=-1).view(-1, 1, 1)
     elif mode == "sequence":
-        mins = xf.min()
-        maxs = xf.max()
+        flat = xf.reshape(-1)
+        mins = torch.quantile(flat, q_low)
+        maxs = torch.quantile(flat, q_high)
     else:
         raise ValueError(f"Unknown norm_mode '{mode}'; expected 'frame' or 'sequence'.")
-    return (xf - mins) / (maxs - mins + 1e-6)
+    return ((xf - mins) / (maxs - mins + 1e-6)).clamp(0.0, 1.0)
 
 
 def _combine_maps(
